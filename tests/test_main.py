@@ -589,3 +589,71 @@ def test_dashboard_posts_to_dedicated_webhook_when_set(repo_tree, monkeypatch):
         exit_code = watcher.main(["--webhook", "https://discord/fake"])
     assert exit_code == 0
     assert mock_dash.call_args.args[0] == "https://discord/dash"
+
+
+def _two_course_tree(repo_tree):
+    courses = [
+        {"key": "eastlake", "name": "Eastlake Golf Club",
+         "base_url": "https://www.eastlakegolfclub.com.au", "booking_resource_id": 3000000},
+        {"key": "beverleypark", "name": "Beverley Park Golf Club",
+         "base_url": "https://beverleypark.miclub.com.au", "booking_resource_id": 3000000},
+    ]
+    (repo_tree / "courses.json").write_text(json.dumps(courses))
+    entries = []
+    for course in ("eastlake", "beverleypark"):
+        for date in ("2026-05-30", "2026-05-31", "2026-06-06"):
+            entries.append({"course": course, "date": date, "earliest": "14:00",
+                            "latest": "16:00", "min_spots": 2, "label": "Watch this"})
+    (repo_tree / "watchlist.json").write_text(json.dumps(entries))
+
+
+def test_one_course_serving_captcha_does_not_stop_the_run(repo_tree, capsys):
+    """A CAPTCHA/unfamiliar page from one course skips that course for the
+    run (fetched once, not once per date) while the others are still scraped,
+    and the run succeeds."""
+    _two_course_tree(repo_tree)
+    (repo_tree / "state.json").write_text(json.dumps({"slots": {}}))
+    calls = []
+
+    def _calendar(course, date):
+        calls.append((course["key"], date))
+        if course["key"] == "beverleypark":
+            return "<html><head><title>Access denied</title></head><body>blocked</body></html>"
+        return load_fixture("eastlake_calendar.html")
+
+    with patch("watcher.fetch_calendar", side_effect=_calendar), \
+         patch("watcher.fetch_timesheet", side_effect=_fake_timesheet), \
+         patch("watcher.post_alert"):
+        exit_code = watcher.main(["--webhook", "https://discord/fake"])
+
+    assert exit_code == 0
+    assert sum(1 for k, _ in calls if k == "beverleypark") == 1
+    assert sum(1 for k, _ in calls if k == "eastlake") == 3
+    err = capsys.readouterr()
+    assert "Access denied" in err.err
+    assert "::warning::beverleypark" in err.out
+    state = json.loads((repo_tree / "state.json").read_text())
+    assert any(k.startswith("eastlake|") for k in state["slots"])
+
+
+def test_unreachable_course_is_skipped_after_first_failure(repo_tree):
+    """A host that times out is tried once per run, not once per date, so one
+    dead site can't eat the job's time budget."""
+    _two_course_tree(repo_tree)
+    (repo_tree / "state.json").write_text(json.dumps({"slots": {}}))
+    calls = []
+
+    def _calendar(course, date):
+        calls.append(course["key"])
+        if course["key"] == "beverleypark":
+            raise ConnectionError("connect timeout")
+        return load_fixture("eastlake_calendar.html")
+
+    with patch("watcher.fetch_calendar", side_effect=_calendar), \
+         patch("watcher.fetch_timesheet", side_effect=_fake_timesheet), \
+         patch("watcher.post_alert"):
+        exit_code = watcher.main(["--webhook", "https://discord/fake"])
+
+    assert exit_code == 0
+    assert calls.count("beverleypark") == 1
+    assert calls.count("eastlake") == 3
