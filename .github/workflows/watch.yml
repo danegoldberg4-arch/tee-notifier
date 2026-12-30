@@ -5,6 +5,11 @@ on:
   # (observed at both */10 and */20), so cadence comes from an external pinger
   # hitting workflow_dispatch every 20 min. See README for pinger setup.
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Scrape and log only: no Discord posts, no state changes"
+        type: boolean
+        default: false
 
 concurrency:
   group: watch
@@ -36,10 +41,11 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_DASHBOARD_WEBHOOK_URL: ${{ secrets.DISCORD_DASHBOARD_WEBHOOK_URL }}
           STATE_DIR: /tmp/state
-        run: mkdir -p /tmp/state && python3 watcher.py
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: mkdir -p /tmp/state && python3 watcher.py $DRY_RUN
 
       - name: Save state
-        if: always()
+        if: always() && !inputs.dry_run
         uses: actions/cache/save@v4
         with:
           path: /tmp/state

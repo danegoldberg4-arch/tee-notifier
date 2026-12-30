@@ -52,6 +52,17 @@ def _looks_like_captcha_or_broken(html: str) -> bool:
         return True
     return False
 
+_TITLE_RE = re.compile(r"<title[^>]*>(?P<title>.*?)</title>", re.DOTALL | re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _describe_page(html: str, limit: int = 160) -> str:
+    """Short one-line description of an unexpected page, for the run log."""
+    m = _TITLE_RE.search(html)
+    title = " ".join(m.group("title").split()) if m else ""
+    text = " ".join(_TAG_RE.sub(" ", _strip_scripts(html)).split())
+    return f"title={title[:80]!r} length={len(html)} text={text[:limit]!r}"
+
 _JS_CELL_DATE_RE = re.compile(
     r"^[A-Z][a-z]{2}\s+(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+\d{2}:\d{2}:\d{2}\s+\S+\s+(?P<year>\d{4})$"
 )
@@ -182,6 +193,9 @@ def find_new_matches(
 
 USER_AGENT = "Mozilla/5.0 (compatible; golf-watcher/1.0; +https://github.com/)"
 HTTP_TIMEOUT_SECONDS = 20
+# (connect, read): an unreachable host fails fast instead of eating the job's
+# 10-minute budget.
+HTTP_FETCH_TIMEOUT = (10, HTTP_TIMEOUT_SECONDS)
 
 
 def fetch_calendar(course: dict, target_date: str) -> str:
@@ -191,7 +205,7 @@ def fetch_calendar(course: dict, target_date: str) -> str:
         f"?bookingResourceId={course['booking_resource_id']}"
         f"&selectedDate={target_date}"
     )
-    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=HTTP_TIMEOUT_SECONDS)
+    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=HTTP_FETCH_TIMEOUT)
     response.raise_for_status()
     return response.text
 
@@ -203,7 +217,7 @@ def fetch_timesheet(course: dict, target_date: str, fee_group_id: str) -> str:
         f"&selectedDate={target_date}"
         f"&feeGroupId={fee_group_id}"
     )
-    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=HTTP_TIMEOUT_SECONDS)
+    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=HTTP_FETCH_TIMEOUT)
     response.raise_for_status()
     return response.text
 
@@ -610,32 +624,49 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"INFO: purged {k} from prior state", file=sys.stderr)
 
     # Scrape every (course, date) referenced by active entries.
+    #
+    # One course that can't be reached, or that serves a CAPTCHA or an
+    # unfamiliar page, must not stop the whole run: the other courses still get
+    # checked and alerted on. The first such failure takes that course out for
+    # the rest of this run (its remaining dates would only fail the same way and
+    # burn the job's time budget), and its last-known slots are carried forward.
     current_slots: dict = {}
     failed_targets: set[tuple[str, str]] = set()
+    down_courses: dict[str, str] = {}  # course_key -> reason
+    scraped_courses: set[str] = set()
     targets = sorted({(w["course"], w["date"]) for w in active_watchlist})
     for course_key, target_date in targets:
         course = courses_by_key[course_key]
+        if course_key in down_courses:
+            failed_targets.add((course_key, target_date))
+            continue
         try:
             calendar_html = fetch_calendar(course, target_date)
         except Exception as exc:
             print(f"WARN: failed to fetch calendar for {course_key} {target_date}: {exc}", file=sys.stderr)
             failed_targets.add((course_key, target_date))
+            down_courses[course_key] = "unreachable"
             continue
         fee_groups = discover_fee_groups(calendar_html, target_date)
         if not fee_groups:
             if _looks_like_captcha_or_broken(calendar_html):
                 print(
-                    f"FATAL: {course_key} returned an unexpected or CAPTCHA page on {target_date}. "
-                    "The booking platform may have enabled CAPTCHA or changed structure.",
+                    f"WARN: {course_key} returned an unexpected or CAPTCHA page on {target_date}. "
+                    "The booking platform may have enabled CAPTCHA, changed structure, or be "
+                    f"blocking this runner. Page: {_describe_page(calendar_html)}",
                     file=sys.stderr,
                 )
-                return 3
+                failed_targets.add((course_key, target_date))
+                down_courses[course_key] = "unexpected or CAPTCHA page"
+                continue
             # Healthy calendar with no cells for our target date -> outside horizon.
+            scraped_courses.add(course_key)
             print(
                 f"WARN: {target_date} is outside {course_key}'s booking horizon; skipping.",
                 file=sys.stderr,
             )
             continue
+        scraped_courses.add(course_key)
         for fg in fee_groups:
             try:
                 ts_html = fetch_timesheet(course, target_date, fg["fee_group_id"])
@@ -647,6 +678,22 @@ def main(argv: list[str] | None = None) -> int:
             current_slots.update(_state_keys_for_date(
                 course_key, target_date, parsed, fg["label"], fg["fee_group_id"],
             ))
+
+    for course_key, reason in sorted(down_courses.items()):
+        # GitHub Actions annotation: shows on the run's summary page without
+        # failing the run.
+        print(f"::warning::{course_key} skipped this run ({reason})")
+    blocked = {k for k, r in down_courses.items() if r != "unreachable"}
+    if targets and not scraped_courses and blocked:
+        # No course scraped and at least one served a CAPTCHA/unfamiliar page:
+        # likely a platform-wide change. Fail loudly rather than silently
+        # watching nothing. (Plain network failures stay non-fatal, as before.)
+        print(
+            "FATAL: no course could be scraped this run "
+            f"({', '.join(f'{k}: {r}' for k, r in sorted(down_courses.items()))}).",
+            file=sys.stderr,
+        )
+        return 3
 
     print(f"INFO: scraped {len(current_slots)} slots across {len({(k.split('|')[0], k.split('|')[1]) for k in current_slots})} (course,date) pairs", file=sys.stderr)
 
